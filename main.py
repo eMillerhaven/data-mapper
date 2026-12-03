@@ -9,12 +9,15 @@ from drafter import *
 # =====================================================================
 
 set_website_title("Data Mapper")
-set_website_framed(True)
-
+set_website_framed(False)
+set_website_style("default")
+    
 # Used AI to learn about Drafter's CSS styling functions and style arguments and implement them for page layout
+add_website_css("body", "margin: 0 !important; padding: 16px !important; box-sizing: border-box;")
 add_website_css("h1", "font-size: 1rem; margin-bottom: 0.4rem;")
 add_website_css("h3", "font-size: 0.75rem; margin-bottom: 0.25rem;")
 add_website_css("#drafter-debug-panel", "display: none;")
+
 
 set_site_information(
     "Evan Miller",
@@ -40,6 +43,11 @@ MONTH_NAMES: list[str] = [
 ]
 AG_FARM_LAT: float = 39.6682
 AG_FARM_LON: float = -75.7457
+
+OVERVIEW_LAT: float = 39.6735
+OVERVIEW_LON: float = -75.6761
+OVERVIEW_ZOOM: int = 11
+STATION_ZOOM: int = 13
 
 NEWARK_AG_FARM_CSV: str = (
     "Month,MAX TEMP (F),MIN TEMP (F),AVG TEMP (F),PRECIP (IN)\n"
@@ -131,6 +139,9 @@ class State:
     table_sort_by: str
     table_sort_reverse: bool
     pending_delete_index: int | None
+    map_center_lat: float
+    map_center_lon: float
+    map_zoom: int
 
 
 # =====================================================================
@@ -141,6 +152,7 @@ def build_nav_bar() -> Div:
     """Create the top navigation bar split across two clean rows."""
     row_one = Row(
         Link("Map Explorer", "index"),
+        Link("Instructions", "instructions_page"),
         Link("Add Data Point", "add_point_page"),
         Link("Import File", "upload_file_page"),
         Link("View Graph", "view_graph_page"),
@@ -155,9 +167,70 @@ def build_nav_bar() -> Div:
     return Div(row_one, row_two)
 
 
-def build_status_banner(state: State) -> Paragraph:
-    """Render the current status message consistently across pages."""
+def build_status_banner(state: State) -> Component:
+    """Render the current status message with an Instructions link on load."""
+    if state.status_message.startswith("Welcome!"):
+        return Row(
+            Paragraph("Status: " + state.status_message),
+            Link("Open Instructions", "instructions_page"),
+            style_gap="8px",
+        )
     return Paragraph("Status: " + state.status_message)
+
+
+@route
+def instructions_page(state: State) -> Page:
+    """Render the concise Instructions, Page Guide, and Design Notes page."""
+    return Page(
+        state,
+        [
+            Header("Instructions & User Guide"),
+            build_nav_bar(),
+            build_status_banner(state),
+            HorizontalRule(),
+            Header("Page Guide", 3),
+            Paragraph(
+                "- Map Explorer: Filter and zoom by coordinate location, toggle single "
+                "layers, click markers to inspect data, and click anywhere else on the "
+                "map to measure distance (km)."
+            ),
+            Paragraph(
+                "- Add Data Point & Import File: Add single observations manually or "
+                "upload CSV/text files using 1-based column numbers (1 = first column) "
+                "for Date and Value. Importing automatically isolates the new dataset "
+                "in the Data Table."
+            ),
+            Paragraph(
+                "- Graph Settings & View Graph: Add datasets individually or by location, "
+                "set X/Y fields and plot type (line, scatter, histogram), and save to view."
+            ),
+            Paragraph(
+                "- Data Table & Remove Datasets: Sort visible datasets by Name, Value, "
+                "or Date, filter by location, or remove datasets by selecting and then confirming which ones you want to remove."
+            ),
+            HorizontalRule(),
+            Header("Design Notes & Quirks", 3),
+            Paragraph(
+                "- Unitless Values: Values dont have units so when they are viewed on the graph or table they will use a generic shared unit."
+            ),
+            Paragraph(
+                "- Coordinate Grouping: Datasets group under a location only when all "
+                "points share identical non-default coordinates. Default (39.6812, "
+                "-75.7519) or mixed coordinates appear under 'Ungrouped / Mixed'."
+            ),
+            Paragraph(
+                "- Sorting vs. Plotting Order: Data Table sorts dates alphabetically "
+                "(e.g., Apr, Aug, Dec...), while View Graph plots points in exact CSV "
+                "row order (Jan to Dec)."
+            ),
+            Paragraph(
+                "- Overlapping Markers: Clicking a marker shared by multiple records "
+                "automatically opens the Data Table filtered to that location."
+            ),
+            HorizontalRule(),
+            Button("Return to Map Explorer", "index"),
+        ],
+    )
 
 
 def make_initial_state() -> State:
@@ -263,8 +336,62 @@ def make_initial_state() -> State:
         table_sort_by="name",
         table_sort_reverse=False,
         pending_delete_index=None,
+        map_center_lat=OVERVIEW_LAT,
+        map_center_lon=OVERVIEW_LON,
+        map_zoom=OVERVIEW_ZOOM,
     )
 
+
+def get_dataset_location_label(ds: Dataset) -> str | None:
+    """Return a shared location label if all points share one non-default coordinate."""
+    if len(ds.datapoints) == 0:
+        return None
+    first_lat = ds.datapoints[0].latitude
+    first_lon = ds.datapoints[0].longitude
+
+    if first_lat == DEFAULT_LAT and first_lon == DEFAULT_LON:
+        return None
+
+    for pt in ds.datapoints:
+        if pt.latitude != first_lat or pt.longitude != first_lon:
+            return None
+
+    if first_lat == AG_FARM_LAT and first_lon == AG_FARM_LON:
+        return "Newark AG Farm"
+    if first_lat == WILMINGTON_LAT and first_lon == WILMINGTON_LON:
+        return "Wilmington"
+    return "Location (" + str(first_lat) + ", " + str(first_lon) + ")"
+
+
+def get_location_options(datasets: list[Dataset]) -> list[str]:
+    """Build dropdown options starting with All Locations plus unique coordinate groups."""
+    options: list[str] = ["All Locations"]
+    has_ungrouped = False
+    for ds in datasets:
+        loc_label = get_dataset_location_label(ds)
+        if loc_label is None:
+            has_ungrouped = True
+        elif loc_label not in options:
+            options.append(loc_label)
+    if has_ungrouped:
+        options.append("Ungrouped / Mixed")
+    return options
+
+
+def apply_location_visibility(datasets: list[Dataset], location_choice: str) -> int:
+    """Toggle datasets ON if they match location_choice (or All Locations), else OFF."""
+    enabled_count = 0
+    for ds in datasets:
+        loc_label = get_dataset_location_label(ds)
+        if location_choice == "All Locations":
+            ds.toggled = True
+        elif location_choice == "Ungrouped / Mixed":
+            ds.toggled = loc_label is None
+        else:
+            ds.toggled = loc_label == location_choice
+        if ds.toggled:
+            enabled_count += 1
+    return enabled_count
 
 # =====================================================================
 # 4. MAP & DISTANCE ACTION GROUP
@@ -296,9 +423,38 @@ def build_map_markers(datasets: list[Dataset]) -> list[MapMarker]:
     return markers
 
 
+def get_location_view(
+    datasets: list[Dataset], location_choice: str
+) -> tuple[float, float, int]:
+    """Return (latitude, longitude, zoom) for the selected location filter."""
+    if location_choice == "All Locations" or location_choice == "Ungrouped / Mixed":
+        return (OVERVIEW_LAT, OVERVIEW_LON, OVERVIEW_ZOOM)
+    if location_choice == "Newark AG Farm":
+        return (AG_FARM_LAT, AG_FARM_LON, STATION_ZOOM)
+    if location_choice == "Wilmington":
+        return (WILMINGTON_LAT, WILMINGTON_LON, STATION_ZOOM)
+
+    for ds in datasets:
+        if get_dataset_location_label(ds) == location_choice and len(ds.datapoints) > 0:
+            pt = ds.datapoints[0]
+            return (pt.latitude, pt.longitude, STATION_ZOOM)
+    return (OVERVIEW_LAT, OVERVIEW_LON, OVERVIEW_ZOOM)
+
+
 def build_layer_toggles(datasets: list[Dataset]) -> list[Component]:
-    """Build toggle buttons for showing or hiding each dataset layer."""
-    controls: list[Component] = [Header("Dataset Layers", 3)]
+    """Build location filter separated from individual dataset layer toggles."""
+    loc_options = get_location_options(datasets)
+    controls: list[Component] = [
+        Header("Filter by Location", 3),
+        Row(
+            SelectBox("location_choice", loc_options),
+            Button("Show Location", "filter_map_location"),
+            style_gap="8px",
+            style_margin_bottom="12px",
+        ),
+        HorizontalRule(),
+        Header("Individual Dataset Layers", 3),
+    ]
     for idx in range(len(datasets)):
         ds = datasets[idx]
         if ds.toggled:
@@ -318,7 +474,7 @@ def build_side_panel(state: State) -> Div:
         Header("Data Mapper"),
         build_nav_bar(),
         HorizontalRule(),
-        Paragraph("Status: " + state.status_message),
+        build_status_banner(state),
     ]
     if state.last_distance is not None:
         dq = state.last_distance
@@ -347,8 +503,8 @@ def index(state: State) -> Page:
     map_view = Map(
         "field_map",
         markers=markers,
-        center=(39.6812, -75.7519),
-        zoom=13,
+        center=(state.map_center_lat, state.map_center_lon),
+        zoom=state.map_zoom,
         on_marker_click="inspect_marker",
         on_click="handle_map_click",
         style_width="100%",
@@ -377,6 +533,26 @@ def index(state: State) -> Page:
             )
         ],
     )
+
+
+@route
+def filter_map_location(state: State, location_choice: str) -> Page:
+    """Filter map markers and zoom to the selected coordinate location."""
+    count = apply_location_visibility(state.datasets, location_choice)
+    new_lat, new_lon, new_zoom = get_location_view(
+        state.datasets, location_choice
+    )
+    state.map_center_lat = new_lat
+    state.map_center_lon = new_lon
+    state.map_zoom = new_zoom
+    state.status_message = (
+        "Filtered map to '"
+        + location_choice
+        + "' ("
+        + str(count)
+        + " dataset(s) visible)."
+    )
+    return index(state)
 
 
 @route
@@ -1120,6 +1296,31 @@ def select_graph_axis(state: State, axis: str, field: str) -> Page:
 
 
 @route
+def select_graph_location(state: State, location_choice: str) -> Page:
+    """Add all datasets from the chosen coordinate location to the graph."""
+    added_count = 0
+    for idx in range(len(state.datasets)):
+        ds = state.datasets[idx]
+        loc_label = get_dataset_location_label(ds)
+        matches = (
+            location_choice == "All Locations"
+            or (location_choice == "Ungrouped / Mixed" and loc_label is None)
+            or (loc_label == location_choice)
+        )
+        if matches and idx not in state.graph_config.dataset_indices:
+            state.graph_config.dataset_indices.append(idx)
+            added_count += 1
+    state.status_message = (
+        "Added "
+        + str(added_count)
+        + " dataset(s) from '"
+        + location_choice
+        + "' to graph."
+    )
+    return graph_settings_page(state)
+
+
+@route
 def graph_settings_page(state: State) -> Page:
     """Render buttons to pick datasets/axes and inputs for chart styling."""
     cfg = state.graph_config
@@ -1130,6 +1331,14 @@ def graph_settings_page(state: State) -> Page:
         build_status_banner(state),
         Header("1. Toggle Datasets to Plot (Select One or More)", 3),
     ]
+
+    page_items.append(
+        Row(
+            SelectBox("location_choice", get_location_options(state.datasets)),
+            Button("Add Location to Graph", "select_graph_location"),
+            style_gap="8px",
+        )
+    )
 
     for idx in range(len(state.datasets)):
         ds = state.datasets[idx]
@@ -1333,6 +1542,20 @@ def toggle_table_dataset(state: State, dataset_idx: int) -> Page:
 
 
 @route
+def filter_table_location(state: State, location_choice: str) -> Page:
+    """Filter visible Data Table datasets by coordinate location."""
+    count = apply_location_visibility(state.datasets, location_choice)
+    state.status_message = (
+        "Filtered table to '"
+        + location_choice
+        + "' ("
+        + str(count)
+        + " dataset(s) visible)."
+    )
+    return data_table_page(state)
+
+
+@route
 def data_table_page(state: State) -> Page:
     """Render a sortable, filterable table of points in visible datasets."""
     rows = get_sorted_rows(
@@ -1367,6 +1590,11 @@ def data_table_page(state: State) -> Page:
             build_nav_bar(),
             build_status_banner(state),
             Header("Dataset Layers", 3),
+            Row(
+                SelectBox("location_choice", get_location_options(state.datasets)),
+                Button("Filter Location", "filter_table_location"),
+                style_gap="8px",
+            ),
             build_table_layer_toggles(state.datasets),
             HorizontalRule(),
             Paragraph(
@@ -1400,10 +1628,12 @@ assert_equal(is_valid_coords(95.0, -75.75), False)
 test_state = make_initial_state()
 assert_equal(len(test_state.datasets), 9)
 assert_equal(len(build_map_markers(test_state.datasets)), 108)
-
-toggle_dataset(test_state, 1)
-assert_equal(test_state.datasets[1].toggled, False)
-assert_equal(len(build_map_markers(test_state.datasets)), 96)
+assert_equal(get_dataset_location_label(test_state.datasets[0]), "Newark AG Farm")
+assert_equal(get_dataset_location_label(test_state.datasets[4]), "Wilmington")
+assert_equal(
+    get_location_options(test_state.datasets),
+    ["All Locations", "Newark AG Farm", "Wilmington"],
+)
 
 save_point(
     test_state,
@@ -1422,7 +1652,7 @@ assert_equal(test_state.table_sort_reverse, False)
 
 toggle_table_dataset(test_state, 0)
 assert_equal(test_state.datasets[0].toggled, False)
-assert_equal(len(get_sorted_rows(test_state.datasets, "name", False)), 84)
+assert_equal(len(get_sorted_rows(test_state.datasets, "name", False)), 96)
 toggle_table_dataset(test_state, 0)
 assert_equal(test_state.datasets[0].toggled, True)
 
@@ -1576,6 +1806,22 @@ confirm_remove_dataset(test_state)
 assert_equal(test_state.pending_delete_index, None)
 assert_equal(len(test_state.datasets), before_delete_count - 1)
 
+filter_map_location(test_state, "Wilmington")
+assert_equal(test_state.datasets[0].toggled, False)
+assert_equal(test_state.datasets[4].toggled, True)
+assert_equal(test_state.map_center_lat, WILMINGTON_LAT)
+assert_equal(test_state.map_center_lon, WILMINGTON_LON)
+assert_equal(test_state.map_zoom, STATION_ZOOM)
+
+filter_table_location(test_state, "All Locations")
+assert_equal(test_state.datasets[4].toggled, True)
+
+test_state.graph_config.dataset_indices = []
+select_graph_location(test_state, "Wilmington")
+assert_equal(len(test_state.graph_config.dataset_indices), 5)
+
+
+instructions_page(test_state)
 
 start_server(make_initial_state())
 
